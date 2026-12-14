@@ -965,7 +965,16 @@ function _downloadSave(what = '') {
 		document.getElementById('confirmTooltipBtn').click();
 	}
 
-	tooltip('Export', null, 'update');
+	/* Unplayed Time Warp time travels in the download as a rewound lastOnline only when the game would warp it back on import; otherwise save() banks it. */
+	const exportTime = Date.now();
+	const reduceBy = usingRealTimeOffline ? _timeWarpRemainderMs(exportTime) : 0;
+	const carryInLastOnline = what !== 'exportAutoTrimps' && usingRealTimeOffline && _timeWarpCanCarryInLastOnline(reduceBy);
+	offlineProgress.atCarriesRemainder = carryInLastOnline;
+	try {
+		tooltip('Export', null, 'update');
+	} finally {
+		offlineProgress.atCarriesRemainder = false;
+	}
 	const saveFile = document.getElementById('exportArea').value.replace(/(\r\n|\n|\r|\s)/gm, '');
 	let saveGame = JSON.parse(LZString.decompressFromBase64(saveFile));
 	document.getElementById('confirmTooltipBtn').click();
@@ -973,12 +982,13 @@ function _downloadSave(what = '') {
 	if (what === 'exportAutoTrimps') {
 		saveGame.options.menu.pauseGame.enabled = 1;
 		saveGame.options.menu.pauseGame.timeAtPause = new Date().getTime();
-	} else if (usingRealTimeOffline) {
+	} else if (carryInLastOnline) {
 		if (game.options.menu.autoSave.enabled !== atConfig.autoSave) {
 			saveGame.options.menu.autoSave.enabled = atConfig.autoSave;
 		}
-		const reduceBy = offlineProgress.totalOfflineTime - offlineProgress.ticksProcessed * 100;
-		['lastOnline', 'portalTime', 'zoneStarted', 'lastSoldierSentAt', 'lastBonePresimpt', 'lastSkeletimp'].forEach((key) => {
+		/* Save time minus the remainder: lastOnline can still hold the rewind that started the current part. */
+		saveGame.global.lastOnline = exportTime - reduceBy;
+		['portalTime', 'zoneStarted', 'lastSoldierSentAt', 'lastBonePresimpt', 'lastSkeletimp'].forEach((key) => {
 			saveGame.global[key] -= reduceBy;
 		});
 	}

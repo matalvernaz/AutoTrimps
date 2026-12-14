@@ -292,7 +292,12 @@ function initialiseScript() {
 	hdStats = new HDStats(true);
 
 	if (usingRealTimeOffline) {
-		if (game.options.menu.offlineProgress.enabled === 1) removeTrustworthyTrimps();
+		/* The game started this warp before AT loaded and paid Hybrid's grant for time past 24 hours. Take it back, since AT warps through that time instead.
+		A warp AT started itself never paid it (atWithheld), so there is nothing to take back. */
+		if (!offlineProgress.atWithheld) {
+			if (game.options.menu.offlineProgress.enabled === 1) removeTrustworthyTrimps();
+			offlineProgress.atWithheld = true;
+		}
 		cancelTooltip();
 	}
 
@@ -351,13 +356,18 @@ function toggleCatchUpMode() {
 	} else if (usingRealTimeOffline && !atConfig.loops.atTimeLapseFastLoop) {
 		['mainLoop', 'guiLoop'].forEach((loop) => startStopLoop(loop, 'stop'));
 		gameLoop = function (makeUp, now) {
+			/* A periodic Time Warp save runs here, between ticks, once the loop has fully counted the previous one. */
+			if (atConfig.timeWarp.saveDue) {
+				atConfig.timeWarp.saveDue = false;
+				_timeWarpSave();
+			}
 			atData.gameLoop(makeUp, now);
 
 			updateInterval();
 			mainCleanup();
 			if (game.global.mapsActive) _adjustGlobalTimers(['mapStarted'], -100);
 			game.global.lastBonePresimpt -= 100;
-			if (atConfig.intervals.thirtyMinute && getPageSetting('timeWarpSaving')) _timeWarpSave();
+			if (atConfig.intervals.thirtyMinute && getPageSetting('timeWarpSaving')) atConfig.timeWarp.saveDue = true;
 
 			if (loops % getPageSetting('timeWarpFrequency') === 0 || atConfig.portal.aWholeNewWorld || liquifiedZone()) {
 				mainLoop();
@@ -479,6 +489,7 @@ function mainLoopU2() {
 }
 
 function guiLoop() {
+	if (typeof _timeWarpUpdateResumeButton === 'function') _timeWarpUpdateResumeButton();
 	if (!usingRealTimeOffline && (!liquifiedZone() || game.global.mapsActive) && getPageSetting('displayEnhancedGrid')) atData.fightInfo.Update();
 	if (atData.performance && atData.performance.isAFK) atData.performance.updateAFKOverlay();
 }

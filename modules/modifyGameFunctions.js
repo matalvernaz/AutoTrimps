@@ -37,7 +37,8 @@ function atlantrimpRespecOverride() {
 if (typeof originalLoad !== 'function') {
 	var originalLoad = load;
 	load = function () {
-		resetLoops();
+		/* Before AT has finished loading, its loops would call modules that are not there yet, and the game must stay held until init. Init starts the loops. */
+		if (atConfig.initialise.loaded) resetLoops();
 		originalLoad(...arguments);
 		try {
 			loadAugustSettings();
@@ -142,53 +143,247 @@ if (typeof Fluffy.originalisRewardActive !== 'function') {
 if (typeof offlineProgress.originalStart !== 'function') {
 	offlineProgress.originalStart = offlineProgress.start;
 	offlineProgress.start = function () {
+		/* Resume and every later part of a resumed warp leave the zone and portal clocks alone, so the push below must not run for them. */
+		const skipClockPush = offlineProgress.atContinuing === true;
+		offlineProgress.atContinuing = false;
 		const trustWorthy = game.options.menu.offlineProgress.enabled;
 		if (game.options.menu.offlineProgress.enabled === 1) game.options.menu.offlineProgress.enabled = 2;
 		offlineProgress.originalStart(...arguments);
-		toggleCatchUpMode();
-		_timeWarpSliderAdj();
+		/* AT started this warp, so the Hybrid grant for time past 24 hours was never paid: Stop Here can bank that time. */
+		if (usingRealTimeOffline) offlineProgress.atWithheld = true;
+		const atReady = typeof atConfig !== 'undefined' && atConfig.initialise && atConfig.initialise.loaded === true;
+		if (atReady) {
+			toggleCatchUpMode();
+			_timeWarpSliderAdj();
+		} else if (usingRealTimeOffline) {
+			/* AT is still loading (a save imported in its first seconds). Hold the warp the way loadScriptsAT does; init restarts it under AT. */
+			clearTimeout(offlineProgress.loop);
+		}
 		while (game.options.menu.offlineProgress.enabled !== trustWorthy) toggleSetting('offlineProgress');
 
 		try {
 			let offlineTime = (offlineProgress.totalOfflineTime / 1000 - 86400) * 1000;
-			if (offlineTime > 0) {
+			if (offlineTime > 0 && !skipClockPush) {
 				const gameTime = getGameTime();
 				offlineTime += 86400000;
 				if (gameTime > game.global.zoneStarted + offlineTime) game.global.zoneStarted += offlineTime;
 				if (gameTime > game.global.portalTime + offlineTime) game.global.portalTime += offlineTime;
 			}
-			if (typeof _setTimeWarpUI === 'function') _setTimeWarpUI();
+			if (atReady && typeof _setTimeWarpUI === 'function') _setTimeWarpUI();
 		} catch (e) {
 			console.log('Loading Time Warp failed ' + e, 'other');
 		}
 	};
 }
 
+/* Unplayed Time Warp time in milliseconds, which is what Stop Here banks: the rest of this part, the offline time past this part's 24 hours,
+and the real time spent warping (AT warps that too). Each term is floored at 0, so a loop that ran past the end of the part never counts against the bank.
+Real time spent paused is not counted, since the game never treats paused time as offline time. */
+function _timeWarpRemainderMs(now = Date.now()) {
+	const pause = game.options.menu.pauseGame;
+	const wallEnd = pause.enabled && pause.timeAtPause > 0 ? Math.min(now, pause.timeAtPause) : now;
+	const unplayedMs = Math.max(0, offlineProgress.progressMax - offlineProgress.ticksProcessed) * 100;
+	const excessMs = Math.max(0, offlineProgress.totalOfflineTime - 86400000);
+	const wallMs = offlineProgress.startTime > 0 ? Math.max(0, wallEnd - offlineProgress.startTime) : 0;
+	return unplayedMs + excessMs + wallMs;
+}
+
+function _timeWarpFormat(seconds) {
+	return offlineProgress.formatTime(Math.max(0, Math.floor(seconds)));
+}
+
+function _timeWarpAnnounce(text) {
+	if (typeof usingScreenReader !== 'undefined' && usingScreenReader && typeof screenReaderAssert === 'function') screenReaderAssert(text);
+}
+
+function _timeWarpLog(text) {
+	if (typeof clientLog === 'function') clientLog('tw', text);
+}
+
+/* The game would warp time carried in lastOnline back on load only when it is at least 5 minutes and offline progress is Hybrid or Time Warp Only
+(checkOfflineProgress), and never for a paused save: load skips offline progress then, and unpausing resets lastOnline. Anything else is banked instead, or it would be lost. */
+function _timeWarpCanCarryInLastOnline(remainderMs) {
+	if (offlineProgress.atResumed === true) return false;
+	if (game.options.menu.pauseGame.enabled) return false;
+	if (remainderMs < 300000) return false;
+	const setting = game.options.menu.offlineProgress.enabled;
+	return setting === 1 || setting === 2;
+}
+
+/* Stop Here: end the warp now and keep everything not yet simulated in the bank, for Resume catch-up. */
+function _timeWarpStopAndBank() {
+	const now = Date.now();
+	const unplayedTicks = Math.max(0, offlineProgress.progressMax - offlineProgress.ticksProcessed);
+	const bankedSeconds = _timeWarpRemainderMs(now) / 1000;
+	/* finish(true) skips the game's own end-of-warp Trustworthy grant and its clock change: this time is banked, not paid out. */
+	offlineProgress.originalFinish(true);
+	/* start() moved both clocks forward for every tick of this part and each tick moved them back. Undo it for the ticks that never ran,
+	so the clocks read what a natural end of this part would leave. */
+	game.global.zoneStarted -= unplayedTicks * 100;
+	game.global.portalTime -= unplayedTicks * 100;
+	/* The time is in the bank now, so the game is caught up to now. lastOnline can still hold the rewind that started this part (the game refreshes it
+	about every 100 ms); left there, a save in that moment would carry the same time twice. */
+	game.global.lastOnline = now;
+	game.global.timeWarpBank = (game.global.timeWarpBank || 0) + bankedSeconds;
+	_timeWarpAnnounce(`Time Warp stopped. ${_timeWarpFormat(bankedSeconds)} of catch-up banked, ${_timeWarpFormat(game.global.timeWarpBank)} in total. To run it, use the Resume catch-up button next to the AutoTrimps button.`);
+	_timeWarpLog(`stop, banked ${Math.round(bankedSeconds)}s, bank ${Math.round(game.global.timeWarpBank)}s`);
+	if (typeof _timeWarpUpdateResumeButton === 'function') _timeWarpUpdateResumeButton();
+}
+
+/* Starts the next part of a warp from `seconds` of time not yet simulated. AT's own chaining rewinds the clocks along with lastOnline (upstream behaviour, unchanged).
+A resumed warp rewinds only lastOnline and the cooldown timers: Stop Here already left the clocks where a natural end would, so they must not move again. */
+function _timeWarpContinue(seconds, resumed = false) {
+	const keys = resumed ? ['lastSoldierSentAt', 'lastSkeletimp', 'lastBonePresimpt', 'lastChargeAt'] : ['portalTime', 'zoneStarted', 'lastSoldierSentAt', 'lastSkeletimp', 'lastBonePresimpt', 'lastChargeAt'];
+	_adjustGlobalTimers(keys, -seconds * 1000);
+	/* Set, not shifted: the game refreshes lastOnline only about every 100 ms, so it may still hold the rewind that started the part just finished. */
+	game.global.lastOnline = Date.now() - seconds * 1000;
+	offlineProgress.atContinuing = resumed;
+	offlineProgress.atResumed = resumed;
+	offlineProgress.start();
+}
+
+/* Starts a warp of `seconds` through _timeWarpContinue as one step that either happens or leaves no trace: if the warp is not running afterwards,
+it is torn down and every value the attempt touched is put back. Returns '' on success, otherwise why it failed. */
+function _timeWarpStartOrRollBack(seconds, resumed) {
+	const global = game.global;
+	const boosts = game.permaBoneBonuses.boosts;
+	const before = {
+		lastOnline: global.lastOnline,
+		portalTime: global.portalTime,
+		zoneStarted: global.zoneStarted,
+		lastSoldierSentAt: global.lastSoldierSentAt,
+		lastSkeletimp: global.lastSkeletimp,
+		lastBonePresimpt: global.lastBonePresimpt,
+		lastOfflineProgress: global.lastOfflineProgress,
+		lastChargeAt: boosts.lastChargeAt,
+		offlineSetting: game.options.menu.offlineProgress.enabled,
+		atContinuing: offlineProgress.atContinuing,
+		atResumed: offlineProgress.atResumed,
+		atWithheld: offlineProgress.atWithheld
+	};
+
+	let failure = '';
+	try {
+		_timeWarpContinue(seconds, resumed);
+		if (!(usingRealTimeOffline === true && offlineProgress.progressMax > 0)) failure = 'the warp did not start';
+	} catch (e) {
+		failure = String((e && e.message) || e) || 'unknown error';
+	}
+	if (!failure) return '';
+
+	try {
+		if (usingRealTimeOffline) offlineProgress.finish(true);
+	} catch (e) {
+		failure += '; teardown: ' + String((e && e.message) || e);
+	}
+	global.lastOnline = before.lastOnline;
+	global.portalTime = before.portalTime;
+	global.zoneStarted = before.zoneStarted;
+	global.lastSoldierSentAt = before.lastSoldierSentAt;
+	global.lastSkeletimp = before.lastSkeletimp;
+	global.lastBonePresimpt = before.lastBonePresimpt;
+	global.lastOfflineProgress = before.lastOfflineProgress;
+	boosts.lastChargeAt = before.lastChargeAt;
+	let guard = 0;
+	while (game.options.menu.offlineProgress.enabled !== before.offlineSetting && guard++ < 8) toggleSetting('offlineProgress');
+	offlineProgress.atContinuing = before.atContinuing;
+	offlineProgress.atResumed = before.atResumed;
+	offlineProgress.atWithheld = before.atWithheld;
+	return failure;
+}
+
+/* Resume catch-up: run banked time as a new warp. Nothing leaves the bank until the warp is running; any failure puts every touched value back. */
+function _timeWarpResume() {
+	const bank = game.global.timeWarpBank || 0;
+	let refusal = '';
+	if (usingRealTimeOffline) refusal = 'Time Warp is already running.';
+	else if (game.options.menu.pauseGame.enabled) refusal = 'The game is paused. Unpause it first.';
+	else if (!(bank > 0)) refusal = 'There is no banked catch-up time.';
+	else if (!game.global.lastOnline) refusal = 'The game has not finished loading.';
+	else if (typeof game.global.lastOfflineProgress === 'number' && game.global.lastOfflineProgress > Date.now()) refusal = "The game's clock is ahead of real time, so it can't start safely.";
+	else if (game.global.viewingUpgrades) refusal = 'Close the portal screen first.';
+	if (refusal) {
+		_timeWarpAnnounce(`Can't resume catch-up. ${refusal}`);
+		return false;
+	}
+
+	const seconds = Math.min(bank, 86400 * 365);
+	const global = game.global;
+	const failure = _timeWarpStartOrRollBack(seconds, true);
+	if (failure) {
+		_timeWarpAnnounce("Couldn't start the catch-up. Nothing was taken from the bank.");
+		_timeWarpLog(`resume failed: ${failure}`);
+		if (typeof _timeWarpUpdateResumeButton === 'function') _timeWarpUpdateResumeButton();
+		return false;
+	}
+
+	global.timeWarpBank = bank - seconds;
+	try {
+		if (typeof _setupTimeWarpAT === 'function') _setupTimeWarpAT();
+		buildingsQueueReset();
+	} catch (e) {
+		console.log('Resume catch-up setup failed ' + e, 'other');
+	}
+	const rest = global.timeWarpBank > 0 ? ` ${_timeWarpFormat(global.timeWarpBank)} stays banked.` : '';
+	_timeWarpAnnounce(`Resuming catch-up, ${_timeWarpFormat(seconds)}.${rest}`);
+	_timeWarpLog(`resume ${Math.round(seconds)}s, bank left ${Math.round(global.timeWarpBank)}s`);
+	if (typeof _timeWarpUpdateResumeButton === 'function') _timeWarpUpdateResumeButton();
+	return true;
+}
+
 //Try to restart TW once it finishes to ensure we don't miss out on time spent running TW.
+//A Stop Here press ends the warp and banks the rest instead of restarting it.
 if (typeof offlineProgress.originalFinish !== 'function') {
 	offlineProgress.originalFinish = offlineProgress.finish;
 	offlineProgress.finish = function () {
 		const { startTime, totalOfflineTime, maxTicks } = offlineProgress;
-		let timeRun = 0;
-
-		/* arguments[0] force ends the loop when loading saves */
-		if (startTime > 0 && !arguments[0] && !game.options.menu.pauseGame.enabled) {
-			const currentTime = new Date().getTime();
-			const totalOfflineTime = offlineProgress.totalOfflineTime / 1000;
-			const oneDayInSeconds = 86400;
-
-			/* do not end Time Warp if it's been under 1s since you last pressed the finish button. */
-			if (totalOfflineTime > oneDayInSeconds && Math.abs(startTime - currentTime) <= 1000) {
-				return;
-			}
-
-			/* identify remaining Time Warp time */
-			const offlineTime = Math.max(0, totalOfflineTime - oneDayInSeconds);
-			timeRun = offlineTime + Math.max(0, (currentTime - startTime) / 1000);
-			timeRun = Math.min(timeRun, oneDayInSeconds * 365); /* cap Time Warp time at 1 year */
-		}
+		const reset = !!arguments[0];
+		const active = usingRealTimeOffline === true && startTime > 0;
+		const completed = offlineProgress.ticksProcessed >= offlineProgress.progressMax;
+		const paused = game.options.menu.pauseGame.enabled;
+		const resumed = offlineProgress.atResumed === true;
+		const withheld = offlineProgress.atWithheld === true;
+		/* These flags belong to this warp; a chained part sets them again. */
+		offlineProgress.atWithheld = false;
+		offlineProgress.atResumed = false;
+		offlineProgress.atContinuing = false;
+		if (atConfig.timeWarp) atConfig.timeWarp.saveDue = false;
 
 		if (game.options.menu.autoSave.enabled !== atConfig.autoSave) toggleSetting('autoSave');
+
+		/* Loading a save, or a warp that is no longer running: finish it the game's own way, never chain. */
+		if (reset || !active) {
+			offlineProgress.originalFinish(...arguments);
+			return;
+		}
+
+		/* Paused: never chain. A warp AT started banks what is left, whether Stop Here was pressed or the part ran out, so pausing loses nothing (a Resume has already left the bank). */
+		if (paused) {
+			if (withheld) _timeWarpStopAndBank();
+			else offlineProgress.originalFinish(...arguments);
+			return;
+		}
+
+		/* Stop Here, pressed before this part ran out. */
+		if (!completed) {
+			if (withheld) {
+				_timeWarpStopAndBank();
+				return;
+			}
+			/* The game started this warp before AT finished loading and its Hybrid grant still stands, so end it exactly as the game would. */
+			offlineProgress.originalFinish(...arguments);
+			_timeWarpAnnounce('Time Warp stopped.');
+			_timeWarpLog('stop before AT loaded, game finish');
+			return;
+		}
+
+		/* This part ran out on its own: keep catching up on whatever is left. */
+		const currentTime = new Date().getTime();
+		const fullTimeRun = Math.max(0, totalOfflineTime / 1000 - 86400) + Math.max(0, (currentTime - startTime) / 1000);
+		const timeRun = Math.min(fullTimeRun, 86400 * 365); /* cap Time Warp time at 1 year */
+		/* Anything past that year goes to the bank instead of being dropped. */
+		const overflowSeconds = withheld ? fullTimeRun - timeRun : 0;
+
 		offlineProgress.originalFinish(...arguments);
 
 		try {
@@ -198,19 +393,90 @@ if (typeof offlineProgress.originalFinish !== 'function') {
 				const remainingText = remainingTime.includes('days') ? `You have ${remainingTime} left to run.` : `This is your last Time Warp loop.`;
 
 				debug(`Running Time Warp again for ${offlineTime} to catchup on the time you missed whilst running it. ${remainingText}`, 'offline');
-				timeRun *= 1000;
-
-				const keys = ['lastOnline', 'portalTime', 'zoneStarted', 'lastSoldierSentAt', 'lastSkeletimp', 'lastBonePresimpt', 'lastChargeAt'];
-				_adjustGlobalTimers(keys, -timeRun);
-
-				offlineProgress.start();
+				if (overflowSeconds > 0) game.global.timeWarpBank = (game.global.timeWarpBank || 0) + overflowSeconds;
+				const failure = _timeWarpStartOrRollBack(timeRun, resumed);
+				if (failure) {
+					/* The next part couldn't start (a clock jump, an error). Bank it rather than drop it; a game-started warp was already paid.
+					The game is caught up to now, so lastOnline is now too (see _timeWarpStopAndBank). */
+					game.global.lastOnline = Date.now();
+					if (withheld) game.global.timeWarpBank = (game.global.timeWarpBank || 0) + timeRun;
+					const bankedText = withheld ? ` ${_timeWarpFormat(timeRun + overflowSeconds)} of catch-up banked, ${_timeWarpFormat(game.global.timeWarpBank)} in total. To run it, use the Resume catch-up button next to the AutoTrimps button.` : '';
+					_timeWarpAnnounce(`Time Warp couldn't start its next part.${bankedText}`);
+					_timeWarpLog(`chain failed: ${failure}${withheld ? `, banked ${Math.round(timeRun)}s` : ''}`);
+					if (typeof _timeWarpUpdateResumeButton === 'function') _timeWarpUpdateResumeButton();
+					return;
+				}
 				if (typeof _setupTimeWarpAT === 'function') _setupTimeWarpAT();
 				buildingsQueueReset();
-			} else if (game.options.menu.autoSave.enabled !== atConfig.autoSave) {
-				toggleSetting('autoSave');
+				const overflowText = overflowSeconds > 0 ? ` ${_timeWarpFormat(overflowSeconds)} past a year went to the bank for Resume catch-up.` : '';
+				_timeWarpAnnounce(`Time Warp: next part started, ${remainingTime} left. Press Stop Here to stop and bank the rest.${overflowText}`);
+				_timeWarpLog(`chain, ${Math.round(timeRun)}s left${resumed ? ', resumed' : ''}${overflowSeconds > 0 ? `, banked ${Math.round(overflowSeconds)}s past a year` : ''}`);
+			} else {
+				if (game.options.menu.autoSave.enabled !== atConfig.autoSave) toggleSetting('autoSave');
+				/* Caught up: lastOnline is now, not whatever rewind started this part (see _timeWarpStopAndBank). */
+				game.global.lastOnline = Date.now();
+				/* 30 seconds or less is left, too little to warp again. Any of it that is real offline time past this part's 24 hours goes to the bank;
+				only the real time spent warping is let go, as before. A warp the game started has already paid that time as Hybrid's grant. */
+				const unplayedOfflineSeconds = Math.max(0, totalOfflineTime / 1000 - 86400);
+				if (withheld && unplayedOfflineSeconds > 0) {
+					game.global.timeWarpBank = (game.global.timeWarpBank || 0) + unplayedOfflineSeconds;
+					_timeWarpAnnounce(`Time Warp finished. ${_timeWarpFormat(unplayedOfflineSeconds)} of catch-up banked, ${_timeWarpFormat(game.global.timeWarpBank)} in total.`);
+					_timeWarpLog(`finish, banked ${Math.round(unplayedOfflineSeconds)}s, bank ${Math.round(game.global.timeWarpBank)}s`);
+					if (typeof _timeWarpUpdateResumeButton === 'function') _timeWarpUpdateResumeButton();
+				}
 			}
 		} catch (e) {
 			console.log('Failed to restart Time Warp to finish it off. ' + e, 'other');
+		}
+	};
+}
+
+/* Every save made during an AT warp stores exactly the state Stop Here would leave: the unplayed time in the bank, the clocks without the unplayed
+ticks' pre-add, the repeat settings and autosave as they were before the warp, lastOnline at the save time, and the current cell's health capped.
+_timeWarpSave and the download, when they carry the time in lastOnline instead, set atCarriesRemainder and get a plain save. */
+if (typeof atData.originalSave !== 'function') {
+	atData.originalSave = save;
+	save = function () {
+		const banking = usingRealTimeOffline === true && offlineProgress.atWithheld === true && offlineProgress.startTime > 0 && offlineProgress.atCarriesRemainder !== true;
+		if (!banking) return atData.originalSave.apply(this, arguments);
+
+		const global = game.global;
+		const menu = game.options.menu;
+		const now = Date.now();
+		const unplayedTicks = Math.max(0, offlineProgress.progressMax - offlineProgress.ticksProcessed);
+		const cell = global.gridArray ? global.gridArray[global.lastClearedCell + 1] : null;
+		const live = {
+			timeWarpBank: global.timeWarpBank,
+			zoneStarted: global.zoneStarted,
+			portalTime: global.portalTime,
+			repeatMap: global.repeatMap,
+			repeatUntil: menu.repeatUntil.enabled,
+			exitTo: menu.exitTo.enabled,
+			autoSave: menu.autoSave.enabled,
+			lastOnline: global.lastOnline,
+			cellHealth: cell ? cell.health : null
+		};
+		try {
+			global.timeWarpBank = (global.timeWarpBank || 0) + _timeWarpRemainderMs(now) / 1000;
+			global.zoneStarted -= unplayedTicks * 100;
+			global.portalTime -= unplayedTicks * 100;
+			global.repeatMap = offlineProgress.repeatSetting;
+			menu.repeatUntil.enabled = offlineProgress.repeatUntil;
+			menu.exitTo.enabled = offlineProgress.exitTo;
+			menu.autoSave.enabled = atConfig.autoSave;
+			global.lastOnline = now;
+			if (cell && cell.health > cell.maxHealth) cell.health = cell.maxHealth;
+			return atData.originalSave.apply(this, arguments);
+		} finally {
+			global.timeWarpBank = live.timeWarpBank;
+			global.zoneStarted = live.zoneStarted;
+			global.portalTime = live.portalTime;
+			global.repeatMap = live.repeatMap;
+			menu.repeatUntil.enabled = live.repeatUntil;
+			menu.exitTo.enabled = live.exitTo;
+			menu.autoSave.enabled = live.autoSave;
+			global.lastOnline = live.lastOnline;
+			if (cell) cell.health = live.cellHealth;
 		}
 	};
 }

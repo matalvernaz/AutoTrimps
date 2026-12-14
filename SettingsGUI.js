@@ -6222,6 +6222,7 @@ function _createButton(id, label, setting, tooltipText, timeWarp = '') {
 
 function _setupATButtons() {
 	_createAutoTrimpsButton();
+	_createResumeCatchUpButton();
 	_createAutoMapsButton();
 	_createStatusTextbox();
 	_createResourcePerHourContainer();
@@ -6297,6 +6298,46 @@ function _createAutoTrimpsButton() {
 	const settingbarRow = document.getElementById('settingsTable').firstElementChild.firstElementChild;
 	settingbarRow.insertBefore(atSettings, settingbarRow.childNodes[10]);
 	_atAccessify(atSettings, { label: 'AutoTrimps settings' });
+}
+
+/* Resume catch-up: runs Time Warp time banked by Stop Here. Shown only while there is banked time and no warp is running. */
+function _createResumeCatchUpButton() {
+	if (document.getElementById('atResumeCatchUpBtn') !== null) return;
+
+	const resumeButton = _createElement(
+		'TD',
+		{
+			id: 'atResumeCatchUpBtn',
+			class: 'btn btn-success',
+			onclick: '_timeWarpResume();'
+		},
+		['Resume catch-up']
+	);
+	/* The game's stylesheet shows every settings bar cell with display: table-cell !important, so only an inline !important can hide this one. */
+	resumeButton.style.setProperty('display', 'none', 'important');
+
+	const settingbarRow = document.getElementById('settingsTable').firstElementChild.firstElementChild;
+	const autoTrimpsButton = document.getElementById('atSettingsBtn');
+	settingbarRow.insertBefore(resumeButton, autoTrimpsButton ? autoTrimpsButton.nextSibling : null);
+	_atAccessify(resumeButton, { label: 'Resume catch-up' });
+	_timeWarpUpdateResumeButton();
+}
+
+function _timeWarpUpdateResumeButton() {
+	const resumeButton = document.getElementById('atResumeCatchUpBtn');
+	if (!resumeButton) return;
+
+	const bank = game.global.timeWarpBank || 0;
+	const show = bank > 0 && !usingRealTimeOffline;
+	if (show) resumeButton.style.removeProperty('display');
+	else if (resumeButton.style.getPropertyValue('display') !== 'none') resumeButton.style.setProperty('display', 'none', 'important');
+	if (!show) return;
+
+	const label = `Resume catch-up, ${offlineProgress.formatTime(Math.max(1, Math.floor(bank)))} banked`;
+	if (resumeButton.getAttribute('aria-label') !== label) {
+		resumeButton.setAttribute('aria-label', label);
+		resumeButton.title = label;
+	}
 }
 
 function _createAutoMapsButton() {

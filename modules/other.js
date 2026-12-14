@@ -461,16 +461,33 @@ function _timeWarpSliderAdj() {
 }
 
 function _timeWarpSave() {
-	const { startTime, totalOfflineTime, ticksProcessed } = offlineProgress;
+	const { startTime } = offlineProgress;
 
 	if (startTime > 0 && !game.options.menu.pauseGame.enabled) {
-		const timeRun = new Date().getTime() - startTime;
-		const reduceBy = totalOfflineTime + timeRun - ticksProcessed * 100;
-		const keys = ['lastOnline', 'portalTime', 'zoneStarted', 'lastSoldierSentAt', 'lastSkeletimp', 'lastBonePresimpt'];
+		const now = Date.now();
+		const reduceBy = _timeWarpRemainderMs(now);
 
+		/* The game only warps time carried in lastOnline back on load in some cases (see _timeWarpCanCarryInLastOnline). Otherwise a plain save banks it. */
+		if (!_timeWarpCanCarryInLastOnline(reduceBy)) {
+			save(false, true);
+			debug(`Game Saved! ${formatTimeForDescriptions(reduceBy / 1000)} of Time Warp banked for Resume catch-up.`, `offline`);
+			return;
+		}
+
+		const keys = ['portalTime', 'zoneStarted', 'lastSoldierSentAt', 'lastSkeletimp', 'lastBonePresimpt'];
+		const liveLastOnline = game.global.lastOnline;
+
+		/* lastOnline is written as save time minus the remainder, not shifted: just after a part starts it can still hold the rewind that started it. */
 		_adjustGlobalTimers(keys, -reduceBy);
-		save(false, true);
-		_adjustGlobalTimers(keys, reduceBy);
+		game.global.lastOnline = now - reduceBy;
+		offlineProgress.atCarriesRemainder = true;
+		try {
+			save(false, true);
+		} finally {
+			offlineProgress.atCarriesRemainder = false;
+			game.global.lastOnline = liveLastOnline;
+			_adjustGlobalTimers(keys, reduceBy);
+		}
 
 		debug(`Game Saved! ${formatTimeForDescriptions(reduceBy / 1000)} of Time Warp left to process.`, `offline`);
 	}
